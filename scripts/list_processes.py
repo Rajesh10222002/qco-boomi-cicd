@@ -14,14 +14,30 @@ against the repo secrets without ever putting the token in a terminal here.
 """
 
 import argparse
+import json
 import os
+from datetime import datetime, timezone
 
 from boomi_client import BoomiClient
+
+
+def _write_json(path, component_type, components):
+    if not path:
+        return
+    rows = sorted(
+        ({"name": c.get("name", ""), "componentId": c.get("componentId", ""),
+          "latestPackageId": c.get("latestPackageId") or ""} for c in components),
+        key=lambda r: r["name"].lower(),
+    )
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"type": component_type, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                   "components": rows}, f, indent=2)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--type", default="process", help="Boomi component type to list (default: process)")
+    parser.add_argument("--json-out", default="", help="also write the list as JSON (qco-boomi-ui's process picker)")
     args = parser.parse_args()
 
     client = BoomiClient()
@@ -30,12 +46,14 @@ def main():
 
     if not components:
         print(f"No components of type '{args.type}' found in this account.")
+        _write_json(args.json_out, args.type, [])
         return
 
     if show_packages:
         for c in components:
             c["latestPackageId"] = client.find_latest_package(c["componentId"])
 
+    _write_json(args.json_out, args.type, components)
     print(f"{len(components)} component(s) of type '{args.type}':\n")
     header = f"{'name':<40} {'componentId':<40}" + (" latestPackageId" if show_packages else "")
     print(header)

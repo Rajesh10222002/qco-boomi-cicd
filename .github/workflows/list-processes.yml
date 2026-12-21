@@ -1,9 +1,9 @@
 name: List Boomi Processes
 
-# One-off lookup, not part of the CI/CD pipeline: run this manually from the
-# Actions tab to see the account's real components and pick the pilot
-# process's componentId, without ever putting the Boomi token in a terminal
-# or chat.
+# Lists the account's Boomi processes (name, componentId, latest package) to
+# the job summary, and uploads them as the `process-catalog` artifact that
+# qco-boomi-ui reads for its process picker. Runs daily and on demand (the
+# UI's "Refresh list" button, or the Actions tab).
 
 run-name: "List Boomi Processes (${{ inputs.component_type || 'process' }})"
 
@@ -14,10 +14,14 @@ on:
         description: "Boomi component type to list"
         required: false
         default: "process"
+  schedule:
+    - cron: "17 2 * * *"   # daily, so the UI's process list stays current
 
 jobs:
   list:
     runs-on: ubuntu-latest
+    env:
+      COMPONENT_TYPE: ${{ inputs.component_type || 'process' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,5 +39,12 @@ jobs:
           BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-          COMPONENT_TYPE: ${{ inputs.component_type || 'process' }}
-        run: python list_processes.py --type "$COMPONENT_TYPE"
+        run: python list_processes.py --type "$COMPONENT_TYPE" --json-out ../process_catalog.json
+
+      - name: Upload process catalog (for qco-boomi-ui)
+        if: env.COMPONENT_TYPE == 'process'
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-catalog
+          path: process_catalog.json
+          retention-days: 30

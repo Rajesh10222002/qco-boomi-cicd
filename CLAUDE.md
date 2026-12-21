@@ -134,6 +134,19 @@ isn't filled in yet, ask rather than inventing a value:
   lookup for live Boomi processes and their latest package, printed to the
   job summary.
 
+- **For qco-boomi-ui** (it never calls Boomi; it reads these artifacts via the GitHub API):
+  - `list-processes.yml` uploads the `process-catalog` artifact
+    (`process_catalog.json`, from `list_processes.py --json-out`) and runs
+    daily, feeding the UI's process picker.
+  - `review.yml` ("Review Process", read-only, no gate/issue) runs the
+    checklist and the structural comparison (`compare` = `dev-vs-pd` or
+    `latest-vs-dev`) and uploads the `review` artifact (`review.json`, built
+    from `validate_checklist.py --json-out` and
+    `diff_component_versions.py --json-out`). `validate_checklist.py` with an
+    empty `--package-id` checks the latest saved version.
+  - Artifact names and JSON shapes are part of the UI contract, like the
+    workflow inputs: change both repos together.
+
 ## What's still open
 
 1. **Flesh out `scripts/run_tests.py`.** It currently assumes each test case

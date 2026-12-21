@@ -1,0 +1,164 @@
+name: Review Process
+
+# Read-only pre-promotion review for qco-boomi-ui's "Review & Compare" page:
+# runs the checklist (checklist.md) and a structural comparison, and uploads
+# both as the `review` artifact (review.json). Deploys nothing, opens no
+# issue, needs no approval.
+#
+#   compare = dev-vs-pd     what promoting would change: PD's live package ->
+#                           Dev's current package; checklist on Dev's package
+#   compare = latest-vs-dev what the next build would change: Dev's package ->
+#                           the latest saved version; checklist on the latest
+
+run-name: "Review · ${{ inputs.process_name }} · ${{ inputs.compare }} · by ${{ inputs.requested_by || github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      process_name:
+        description: "Process name (as shown in Boomi)"
+        required: true
+        type: string
+      compare:
+        description: "What to compare"
+        required: false
+        type: choice
+        default: dev-vs-pd
+        options:
+          - dev-vs-pd
+          - latest-vs-dev
+      requested_by:
+        description: "Who asked for this run (filled in by the qco-boomi-ui app; leave blank when running by hand)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# Inputs reach shell steps only through env vars, never as ${{ }} in a script.
+env:
+  PROCESS_NAME: ${{ inputs.process_name }}
+  COMPARE: ${{ inputs.compare || 'dev-vs-pd' }}
+  REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
+  BOOMI_ACCOUNT_ID: ${{ secrets.BOOMI_ACCOUNT_ID }}
+  BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
+  BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
+  BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve process
+        id: comp
+        working-directory: scripts
+        run: python write_ad_hoc_config.py --name "$PROCESS_NAME" --out ../adhoc.json >> "$GITHUB_OUTPUT"
+
+      - name: Current Dev package
+        id: dev
+        continue-on-error: true
+        working-directory: scripts
+        run: python resolve_current_package.py --name "$PROCESS_NAME" --environment dev >> "$GITHUB_OUTPUT"
+
+      - name: Current PD package
+        id: pd
+        working-directory: scripts
+        run: python describe_current.py --name "$PROCESS_NAME" --environment prod >> "$GITHUB_OUTPUT"
+
+      - name: Compare
+        id: diff
+        continue-on-error: true
+        working-directory: scripts
+        env:
+          COMPONENT_ID: ${{ steps.comp.outputs.resolved-component-id }}
+          DEV_PACKAGE: ${{ steps.dev.outputs.package-id }}
+          PD_PACKAGE: ${{ steps.pd.outputs.current-package-id }}
+        run: |
+          mkdir -p ../review
+          if [ "$COMPARE" = "latest-vs-dev" ]; then
+            from="$DEV_PACKAGE"; to=""
+          else
+            if [ -z "$DEV_PACKAGE" ]; then
+              echo '{"available": false, "reason": "Nothing is deployed in Dev yet, so there is nothing to promote."}' > ../review/diff.json
+              exit 0
+            fi
+            from="$PD_PACKAGE"; to="$DEV_PACKAGE"
+          fi
+          python diff_component_versions.py --component-id "$COMPONENT_ID" \
+            --from-package-id "$from" --to-package-id "$to" \
+            --out ../component_diff.txt --json-out ../review/diff.json >> "$GITHUB_OUTPUT"
+
+      - name: Checklist
+        id: checklist
+        continue-on-error: true
+        working-directory: scripts
+        env:
+          COMPONENT_ID: ${{ steps.comp.outputs.resolved-component-id }}
+          DEV_PACKAGE: ${{ steps.dev.outputs.package-id }}
+        run: |
+          mkdir -p ../review
+          if [ "$COMPARE" = "latest-vs-dev" ]; then pkg=""; else pkg="$DEV_PACKAGE"; fi
+          if [ "$COMPARE" = "dev-vs-pd" ] && [ -z "$pkg" ]; then
+            echo "Nothing deployed in Dev yet; checklist skipped." >&2
+            exit 0
+          fi
+          python validate_checklist.py --process-name "$PROCESS_NAME" --component-id "$COMPONENT_ID" \
+            --package-id "$pkg" --source-environment dev \
+            --out ../review/checklist.md --json-out ../review/checklist.json >> "$GITHUB_OUTPUT"
+          cat ../review/checklist.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assemble review.json
+        if: always() && steps.comp.outcome == 'success'
+        env:
+          COMPONENT_ID: ${{ steps.comp.outputs.resolved-component-id }}
+          DEV_PACKAGE: ${{ steps.dev.outputs.package-id }}
+          DEV_VERSION: ${{ steps.dev.outputs.version }}
+          PD_PACKAGE: ${{ steps.pd.outputs.current-package-id }}
+          PD_CURRENT: ${{ steps.pd.outputs.current }}
+          CHECKLIST_OUTCOME: ${{ steps.checklist.outcome }}
+          DIFF_OUTCOME: ${{ steps.diff.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p review
+          python - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          e = os.environ
+          def load(path, failed_msg):
+              if os.path.exists(path):
+                  with open(path, encoding="utf-8") as f:
+                      return json.load(f)
+              return {"error": failed_msg}
+          checklist = load("review/checklist.json",
+                           "Nothing deployed in Dev yet." if e["COMPARE"] == "dev-vs-pd" and not e["DEV_PACKAGE"]
+                           else "The checklist could not be run (see the run log).")
+          diff = load("review/diff.json", "The comparison could not be produced (see the run log).")
+          review = {
+              "process_name": e["PROCESS_NAME"], "component_id": e["COMPONENT_ID"], "compare": e["COMPARE"],
+              "requested_by": e["REQUESTED_BY"], "run_url": e["RUN_URL"],
+              "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "dev": {"package_id": e["DEV_PACKAGE"], "version": e["DEV_VERSION"]},
+              "pd": {"package_id": e["PD_PACKAGE"], "description": e["PD_CURRENT"]},
+              "checklist": checklist, "diff": diff,
+          }
+          with open("review/review.json", "w", encoding="utf-8") as f:
+              json.dump(review, f, indent=2)
+          PY
+
+      - name: Upload review
+        if: always() && steps.comp.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: review
+          path: review/
+          retention-days: 30

@@ -34,6 +34,11 @@ On success, prints `xml-diff-available=true`, writes the change list to
 either document fails to parse as XML, falls back to a raw pretty-printed
 line diff instead of the structural summary.
 
+--json-out PATH also writes the result as JSON for qco-boomi-ui:
+    {"available": true, "mode": "structural"|"raw", "from_label", "to_label",
+     "changes": [{"kind": "added"|"removed"|"changed", "path", "detail", "text"}]}
+or {"available": false, "reason": "..."}.
+
 Usage:
     python scripts/diff_component_versions.py --component-id X --from-package-id A --to-package-id B
     python scripts/diff_component_versions.py --component-id X --from-package-id A   # to = current live XML
@@ -42,7 +47,9 @@ Usage:
 
 import argparse
 import difflib
+import json
 import os
+import re
 import sys
 import xml.dom.minidom
 import xml.etree.ElementTree as ET
@@ -182,9 +189,33 @@ def _pretty(xml_text):
     return "\n".join(line for line in pretty.splitlines() if line.strip()) + "\n"
 
 
+_JSON_OUT = None
+_LINE = re.compile(r"^(?P<path>.*?): (?P<detail>(?:attribute '|value changed|added|removed|number of ).*)$", re.S)
+
+
+def _write_json(obj):
+    if _JSON_OUT:
+        with open(_JSON_OUT, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2)
+
+
+def _classify(line):
+    """Split one structural-diff line into path / detail and an added/removed/changed kind."""
+    m = _LINE.match(line)
+    path, detail = (m.group("path"), m.group("detail")) if m else ("", line)
+    if detail.startswith("added") or re.match(r"attribute '[^']*' added", detail):
+        kind = "added"
+    elif detail.startswith("removed") or re.match(r"attribute '[^']*' removed", detail):
+        kind = "removed"
+    else:
+        kind = "changed"
+    return {"kind": kind, "path": path, "detail": detail, "text": line}
+
+
 def _fail(reason):
     print("xml-diff-available=false")
     print(reason, file=sys.stderr)
+    _write_json({"available": False, "reason": reason})
 
 
 def main():
@@ -193,7 +224,10 @@ def main():
     parser.add_argument("--from-package-id", default="")
     parser.add_argument("--to-package-id", default="")
     parser.add_argument("--out", default="component_diff.txt")
+    parser.add_argument("--json-out", default="", help="also write the result as JSON (for qco-boomi-ui)")
     args = parser.parse_args()
+    global _JSON_OUT
+    _JSON_OUT = args.json_out or None
 
     client = BoomiClient()
 
@@ -239,6 +273,8 @@ def main():
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
 
     if changes is not None:
+        _write_json({"available": True, "mode": "structural", "from_label": from_label, "to_label": to_label,
+                     "changes": [_classify(c) for c in changes]})
         with open(args.out, "w") as f:
             f.write(f"{from_label} -> {to_label}\n\n")
             if changes:
@@ -272,6 +308,10 @@ def main():
     )
     with open(args.out, "w") as f:
         f.writelines(diff_lines)
+    _write_json({"available": True, "mode": "raw", "from_label": from_label, "to_label": to_label,
+                 "changes": [{"kind": "added" if l.startswith("+") else "removed", "path": "", "detail": l[1:].rstrip("\n"),
+                              "text": l.rstrip("\n")}
+                             for l in diff_lines[2:] if l[:1] in "+-"]})
     print(f"Structural diff unavailable (XML didn't parse) — wrote a raw line diff to {args.out} instead", file=sys.stderr)
 
     if summary_path:

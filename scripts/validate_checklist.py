@@ -557,6 +557,7 @@ def main():
     parser.add_argument("--xml-file", default="", help="offline: validate this XML file instead of calling Boomi")
     parser.add_argument("--source-environment", default="dev", help="environment the package is promoted from")
     parser.add_argument("--out", default="checklist_report.md")
+    parser.add_argument("--json-out", default="", help="also write the results as JSON (for qco-boomi-ui)")
     args = parser.parse_args()
 
     ctx = {"process_name": args.process_name, "map_roots": {}, "map_ids": set(),
@@ -568,20 +569,24 @@ def main():
             xml_text = f.read()
         title = os.path.basename(args.xml_file)
     else:
-        if not args.component_id or not args.package_id:
-            parser.error("--component-id and --package-id are required unless --xml-file is given")
+        if not args.component_id:
+            parser.error("--component-id is required unless --xml-file is given")
         from boomi_client import BoomiClient
         client = BoomiClient()
-        version = next(
-            (p.get("componentVersion") for p in client.list_packages(args.component_id, limit=200)
-             if p.get("packageId") == args.package_id),
-            None,
-        )
-        if version is None:
-            print(f"Could not resolve a componentVersion for package {args.package_id}", file=sys.stderr)
-            sys.exit(1)
-        xml_text = client.get_component_xml(args.component_id, version=version)
-        title = f"{args.process_name} (package {args.package_id}, component v{version})"
+        if args.package_id:
+            version = next(
+                (p.get("componentVersion") for p in client.list_packages(args.component_id, limit=200)
+                 if p.get("packageId") == args.package_id),
+                None,
+            )
+            if version is None:
+                print(f"Could not resolve a componentVersion for package {args.package_id}", file=sys.stderr)
+                sys.exit(1)
+            xml_text = client.get_component_xml(args.component_id, version=version)
+            title = f"{args.process_name} (package {args.package_id}, component v{version})"
+        else:  # no package: the latest saved version, i.e. what the next build would package
+            xml_text = client.get_component_xml(args.component_id)
+            title = f"{args.process_name} (latest saved version, not yet packaged)"
 
 
     root = _parse(xml_text)
@@ -597,6 +602,15 @@ def main():
     report = render_markdown(results, title)
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(report)
+    if args.json_out:
+        p, fl, v = _counts(results)
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump({
+                "title": title,
+                "counts": {"passed": p, "failed": fl, "review": v, "total": len(results)},
+                "results": results,
+                "how": {item: {"type": kind, "how": how} for item, (kind, how) in HOW_VALIDATED.items()},
+            }, f, indent=2)
 
     for status, key in ((PASS, "passed"), (FAIL, "failed"), (REVIEW, "review")):
         print(f"checklist-{key}={sum(1 for r in results if r['status'] == status)}")
