@@ -1,7 +1,7 @@
 {
-  "_comment": "PD (production) environment config. Promotions into this environment_id go through the GitHub 'production' Environment's required-reviewer gate, if one is configured. atom_id is still a placeholder: the trial account's PD environment shows 0 runtimes, so there's no atom to attach yet.",
-  "environment_id": "b33e4642-b3c4-4583-968e-6bba624b77aa",
-  "atom_id": "REPLACE-WITH-PD-ATOM-ID",
+  "_comment": "PD = Boomi environment 'Prod' (classification Production, runtime 'Production' attached). Promotions here go through the GitHub 'production' Environment's reviewer gate. Deploys use environment_id only; atom_id is informational and not read by any script.",
+  "environment_id": "b74f3d76-77ec-40f0-9360-75ce75a60b12",
+  "atom_id": "",
   "extensions": {
     "example_connection_url": "https://pd.example.internal/api"
   }
