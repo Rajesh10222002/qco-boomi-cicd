@@ -16,17 +16,57 @@ against the repo secrets without ever putting the token in a terminal here.
 import argparse
 import json
 import os
+import sys
 from datetime import datetime, timezone
 
 from boomi_client import BoomiClient
 
+_ENV_DIR = os.path.join(os.path.dirname(__file__), "..", "environments")
+ENVIRONMENTS = ("dev", "prod")
 
-def _write_json(path, component_type, components):
+
+def _environment_id(environment):
+    with open(os.path.join(_ENV_DIR, f"{environment}.json"), encoding="utf-8") as f:
+        return json.load(f)["environment_id"]
+
+
+def live_deployments(client):
+    """{env: {componentId: DeployedPackage}} of what Boomi says is active in each
+    environment, however it got there (incl. deploys done by hand in Boomi).
+    An environment whose lookup fails is left out, not fatal."""
+    out = {}
+    for env in ENVIRONMENTS:
+        try:
+            records = client.list_deployed_packages(_environment_id(env))
+        except Exception as exc:
+            print(f"Could not read {env} deployments from Boomi: {type(exc).__name__}: {exc}", file=sys.stderr)
+            continue
+        active = {}
+        for r in records:
+            if str(r.get("active", True)).lower() == "false":
+                continue
+            cid = r.get("componentId")
+            if cid and r.get("deployedDate", "") >= active.get(cid, {}).get("deployedDate", ""):
+                active[cid] = r
+        out[env] = active
+    return out
+
+
+def _live_entry(dep):
+    if not dep:
+        return None
+    return {k: dep.get(k, "") for k in ("packageId", "packageVersion", "deployedDate", "deployedBy")}
+
+
+def _write_json(path, component_type, components, live=None):
     if not path:
         return
+    live = live or {}
     rows = sorted(
         ({"name": c.get("name", ""), "componentId": c.get("componentId", ""),
-          "latestPackageId": c.get("latestPackageId") or ""} for c in components),
+          "latestPackageId": c.get("latestPackageId") or "",
+          "live": {env: _live_entry(live[env].get(c.get("componentId"))) for env in live}}
+         for c in components),
         key=lambda r: r["name"].lower(),
     )
     with open(path, "w", encoding="utf-8") as f:
@@ -49,11 +89,13 @@ def main():
         _write_json(args.json_out, args.type, [])
         return
 
+    live = {}
     if show_packages:
         for c in components:
             c["latestPackageId"] = client.find_latest_package(c["componentId"])
+        live = live_deployments(client)
 
-    _write_json(args.json_out, args.type, components)
+    _write_json(args.json_out, args.type, components, live)
     print(f"{len(components)} component(s) of type '{args.type}':\n")
     header = f"{'name':<40} {'componentId':<40}" + (" latestPackageId" if show_packages else "")
     print(header)
