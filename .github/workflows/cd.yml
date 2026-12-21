@@ -1,5 +1,7 @@
 name: CD - Promote
 
+run-name: "Promote to PD · ${{ inputs.process_name }} · by ${{ inputs.requested_by || github.actor }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -30,6 +32,13 @@ permissions:
   contents: write # the deploy job commits the deployment-ledger update
   issues: write
   deployments: write
+
+# Inputs reach shell steps only through these env vars ("$PROCESS_NAME"),
+# never as ${{ }} pasted into a script. Same for step outputs that carry
+# user-typed text (version labels, the 'currently live' description).
+env:
+  PROCESS_NAME: ${{ inputs.process_name }}
+  REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
 
 jobs:
   # Dev -> Production (no QA stage). Resolves the package currently deployed in Dev, runs the
@@ -62,7 +71,7 @@ jobs:
           BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-        run: python resolve_current_package.py --name "${{ inputs.process_name }}" --environment dev >> "$GITHUB_OUTPUT"
+        run: python resolve_current_package.py --name "$PROCESS_NAME" --environment dev >> "$GITHUB_OUTPUT"
 
       # Best-effort, display-only lookup of what's currently in production.
       - name: Describe current production state
@@ -73,20 +82,24 @@ jobs:
           BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-        run: python describe_current.py --name "${{ inputs.process_name }}" --environment prod >> "$GITHUB_OUTPUT"
+        run: python describe_current.py --name "$PROCESS_NAME" --environment prod >> "$GITHUB_OUTPUT"
 
       - name: Summary - promotion request
+        env:
+          RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
+          RESOLVED_PACKAGE: ${{ steps.resolve.outputs.package-id }}
+          CURRENT_DESC: ${{ steps.current.outputs.current }}
         run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          # 🚀 Promote `${{ inputs.process_name }}` from Dev to Production
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          # 🚀 Promote \`$PROCESS_NAME\` from Dev to Production
 
           | | |
           |---|---|
-          | **Process** | ${{ inputs.process_name }} |
-          | **Version to deploy** | ${{ steps.resolve.outputs.version }} |
-          | **Package** | `${{ steps.resolve.outputs.package-id }}` |
-          | **Currently in Production** | ${{ steps.current.outputs.current }} |
-          | **Requested by** | ${{ inputs.requested_by || github.actor }} (triggered by @${{ github.actor }}) |
+          | **Process** | $PROCESS_NAME |
+          | **Version to deploy** | $RESOLVED_VERSION |
+          | **Package** | \`$RESOLVED_PACKAGE\` |
+          | **Currently in Production** | $CURRENT_DESC |
+          | **Requested by** | $REQUESTED_BY (triggered by @${{ github.actor }}) |
           | **Run** | [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |
 
           ---
@@ -107,7 +120,7 @@ jobs:
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
         run: |
           python validate_checklist.py \
-            --process-name "${{ inputs.process_name }}" \
+            --process-name "$PROCESS_NAME" \
             --component-id "${{ steps.resolve.outputs.component-id }}" \
             --package-id "${{ steps.resolve.outputs.package-id }}" \
             --source-environment dev \
@@ -160,8 +173,11 @@ jobs:
         id: create_issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
+          RESOLVED_PACKAGE: ${{ steps.resolve.outputs.package-id }}
+          CURRENT_DESC: ${{ steps.current.outputs.current }}
         run: |
-          diff_line="prod: ${{ steps.current.outputs.current }} -> ${{ steps.resolve.outputs.version }} (package ${{ steps.resolve.outputs.package-id }})"
+          diff_line="prod: $CURRENT_DESC -> $RESOLVED_VERSION (package $RESOLVED_PACKAGE)"
           if [ "${{ steps.xmldiff.outputs.xml-diff-available }}" = "true" ]; then
             xml_diff_note="See this run's job summary and the process-diff artifact."
           else
@@ -172,17 +188,17 @@ jobs:
           else
             checklist_md="Checklist validation did not run (see the run logs) — review manually."
           fi
-          issue_title="Promote ${{ inputs.process_name }} to production"
+          issue_title="Promote $PROCESS_NAME to production"
           issue_body=$(cat <<EOF
-          Process: ${{ inputs.process_name }}
-          Package: ${{ steps.resolve.outputs.package-id }}
-          Version: ${{ steps.resolve.outputs.version }}
+          Process: $PROCESS_NAME
+          Package: $RESOLVED_PACKAGE
+          Version: $RESOLVED_VERSION
           Source: dev
           Target: prod
           Deployment: $diff_line
           Process diff: $xml_diff_note
 
-          Requested by: ${{ inputs.requested_by || github.actor }} (triggered by ${{ github.actor }})
+          Requested by: $REQUESTED_BY (triggered by ${{ github.actor }})
           Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
           $checklist_md
@@ -274,7 +290,7 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -d "$(jq -n --arg ref "${{ github.sha }}" \
-                  --arg desc "Promote ${{ inputs.process_name }} (package ${{ needs.prepare.outputs.package-id }})" \
+                  --arg desc "Promote $PROCESS_NAME (package ${{ needs.prepare.outputs.package-id }})" \
                   '{ref: $ref, environment: "production", auto_merge: false, required_contexts: [], description: $desc}')" \
             "https://api.github.com/repos/${{ github.repository }}/deployments")
           deployment_id=$(echo "$response" | jq -r '.id')
@@ -301,15 +317,16 @@ jobs:
           BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
+          PROMOTED_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           python scripts/update_deployment_ledger.py \
-            --process-name "${{ inputs.process_name }}" \
+            --process-name "$PROCESS_NAME" \
             --component-id "${{ needs.prepare.outputs.component-id }}" \
             --environment prod \
             --package-id "${{ needs.prepare.outputs.package-id }}" \
-            --version "${{ needs.prepare.outputs.version }}" \
+            --version "$PROMOTED_VERSION" \
             --action promote --status success \
-            --requested-by "${{ inputs.requested_by || github.actor }}" \
+            --requested-by "$REQUESTED_BY" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           git config user.name "github-actions[bot]"
@@ -318,7 +335,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No ledger changes to commit."
           else
-            git commit -m "Record production promotion: ${{ inputs.process_name }} (${{ needs.prepare.outputs.package-id }})"
+            git commit -m "Record production promotion: $PROCESS_NAME (${{ needs.prepare.outputs.package-id }})"
             pushed=false
             for attempt in 1 2 3; do
               git fetch origin "${{ github.ref_name }}"

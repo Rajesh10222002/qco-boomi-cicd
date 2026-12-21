@@ -4,6 +4,8 @@ name: Extension Probe
 # uses, and which of their fields Boomi exposes as environment extensions in the
 # chosen environment. Never prints a value — only field names and flags.
 
+run-name: "Extension Probe · ${{ inputs.environment }} · ${{ inputs.process_name }}"
+
 on:
   workflow_dispatch:
     inputs:

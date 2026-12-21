@@ -5,6 +5,8 @@ name: Deployment History
 # which one is CURRENT) — including deployments done by hand in the Boomi UI.
 # Copy a Package ID from the table into the "Rollback" workflow to go back.
 
+run-name: "Deployment History · ${{ inputs.environment }} · ${{ inputs.process_name }}"
+
 on:
   workflow_dispatch:
     inputs:

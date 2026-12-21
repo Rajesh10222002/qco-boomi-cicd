@@ -12,6 +12,8 @@ name: Build & Deploy to Dev
 # favor of always requiring an explicit process_name; this workflow no
 # longer reads components.json at all.)
 
+run-name: "Build & Deploy to Dev · ${{ inputs.process_name }} ${{ inputs.version }} · by ${{ inputs.requested_by || github.actor }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -43,6 +45,16 @@ permissions:
   issues: write
   deployments: write
 
+# Inputs reach shell steps only through these env vars ("$PROCESS_NAME"),
+# never as ${{ }} pasted into a script, so a quote or $(...) in an input is
+# just text. Keep it that way when adding steps.
+env:
+  PROCESS_NAME: ${{ inputs.process_name }}
+  PKG_VERSION: ${{ inputs.version }}
+  COMPONENT_ID_INPUT: ${{ inputs.component_id }}
+  RUN_COMMENT: ${{ inputs.comment }}
+  REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
+
 jobs:
   # Resolves the process and opens the tracking issue *before* the
   # "build-and-deploy" job's environment gate — so whoever's reviewing the
@@ -73,8 +85,8 @@ jobs:
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
         run: |
           python write_ad_hoc_config.py \
-            --name "${{ github.event.inputs.process_name }}" \
-            --component-id "${{ github.event.inputs.component_id }}" \
+            --name "$PROCESS_NAME" \
+            --component-id "$COMPONENT_ID_INPUT" \
             --out ../ad_hoc_components.json >> "$GITHUB_OUTPUT"
 
       # Best-effort, display-only lookup of what's currently in Dev (before
@@ -88,7 +100,7 @@ jobs:
           BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-        run: python describe_current.py --name "${{ github.event.inputs.process_name }}" --environment dev >> "$GITHUB_OUTPUT"
+        run: python describe_current.py --name "$PROCESS_NAME" --environment dev >> "$GITHUB_OUTPUT"
 
       # Structural diff (elements/attributes changed, in plain terms, not
       # raw XML) against the component's current live definition (nothing's
@@ -121,27 +133,27 @@ jobs:
         id: create_issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_DESC: ${{ steps.current.outputs.current }}
+          RESOLVED_COMPONENT_ID: ${{ steps.procs.outputs.resolved-component-id }}
+          DIFF_OK: ${{ steps.xmldiff.outputs.xml-diff-available }}
         run: |
-          diff_line="dev: ${{ steps.current.outputs.current }} -> ${{ github.event.inputs.version }} (pending build)"
-          if [ "${{ steps.xmldiff.outputs.xml-diff-available }}" = "true" ]; then
+          diff_line="dev: $CURRENT_DESC -> $PKG_VERSION (pending build)"
+          if [ "$DIFF_OK" = "true" ]; then
             xml_diff_note="See this run's job summary and the process-diff artifact."
           else
             xml_diff_note="Not available for this run (see job summary/logs for why)."
           fi
-          issue_title="Build & Deploy to Dev — ${{ github.event.inputs.process_name }} (${{ github.event.inputs.version }})"
-          issue_body=$(cat <<EOF
-          {
-          "process_name": "${{ github.event.inputs.process_name }}",
-          "component_id": "${{ steps.procs.outputs.resolved-component-id || github.event.inputs.component_id }}",
-          "version": "${{ github.event.inputs.version }}",
-          "diff": "$diff_line",
-          "process_diff": "$xml_diff_note",
-          "requested_by": "${{ inputs.requested_by || github.actor }}",
-          "comment": "${{ github.event.inputs.comment }}",
-          "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          }
-          EOF
-          )
+          issue_title="Build & Deploy to Dev — $PROCESS_NAME ($PKG_VERSION)"
+          issue_body=$(jq -n \
+            --arg process_name "$PROCESS_NAME" \
+            --arg component_id "${RESOLVED_COMPONENT_ID:-$COMPONENT_ID_INPUT}" \
+            --arg version "$PKG_VERSION" \
+            --arg diff "$diff_line" \
+            --arg process_diff "$xml_diff_note" \
+            --arg requested_by "$REQUESTED_BY" \
+            --arg comment "$RUN_COMMENT" \
+            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            '$ARGS.named')
           response=$(curl -s -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -150,7 +162,7 @@ jobs:
           issue_number=$(echo "$response" | jq -r '.number')
           echo "issue-number=$issue_number" >> "$GITHUB_OUTPUT"
 
-          echo "## Dev deploy: ${{ github.event.inputs.process_name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Dev deploy: $PROCESS_NAME" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "$diff_line" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -179,7 +191,7 @@ jobs:
         working-directory: scripts
         run: |
           python write_ad_hoc_config.py \
-            --name "${{ github.event.inputs.process_name }}" \
+            --name "$PROCESS_NAME" \
             --component-id "${{ needs.prepare.outputs.resolved-component-id }}" \
             --out ../ad_hoc_components.json
 
@@ -190,7 +202,7 @@ jobs:
           BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-        run: python package_component.py --config ../ad_hoc_components.json --version "${{ github.event.inputs.version }}" --out ../packages.json
+        run: python package_component.py --config ../ad_hoc_components.json --version "$PKG_VERSION" --out ../packages.json
 
       - name: Create deployment record
         id: create_deployment
@@ -214,7 +226,7 @@ jobs:
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
         run: |
-          python deploy_component.py --process-name "${{ github.event.inputs.process_name }}" \
+          python deploy_component.py --process-name "$PROCESS_NAME" \
             --packages ../packages.json --env dev --config ../environments/dev.json
 
       # Records this Dev deploy into deployments/{ledger,current}.csv and
@@ -225,7 +237,7 @@ jobs:
       - name: Record deployment in ledger
         if: steps.deploy.outcome == 'success'
         run: |
-          proc_name="${{ github.event.inputs.process_name }}"
+          proc_name="$PROCESS_NAME"
           package_id=$(jq -r --arg name "$proc_name" '.packages[] | select(.name==$name) | .package_id' packages.json)
           component_id=$(jq -r --arg name "$proc_name" '.packages[] | select(.name==$name) | .component_id' packages.json)
           version=$(jq -r --arg name "$proc_name" '.packages[] | select(.name==$name) | .version' packages.json)
@@ -237,7 +249,7 @@ jobs:
             --package-id "$package_id" \
             --version "$version" \
             --action ci-deploy --status success \
-            --requested-by "${{ inputs.requested_by || github.actor }}" \
+            --requested-by "$REQUESTED_BY" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           git config user.name "github-actions[bot]"

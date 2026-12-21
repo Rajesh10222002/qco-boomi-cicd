@@ -9,6 +9,8 @@ name: Rollback
 # the target GitHub Environment (dev / qa / production) — a reviewer approves
 # there — then redeploys the package and records it.
 
+run-name: "Rollback ${{ inputs.environment }} · ${{ inputs.process_name }} → ${{ inputs.package_id }} · by ${{ inputs.requested_by || github.actor }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -47,6 +49,11 @@ permissions:
   contents: write # the "rollback" job commits the deployment-ledger update
   issues: write
   deployments: write
+
+# Inputs reach shell steps only through env vars, never as ${{ }} pasted
+# into a script.
+env:
+  REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
 
 jobs:
   prepare:
@@ -138,7 +145,7 @@ jobs:
           |---|---|
           | **Now live** | $CURRENT |
           | **Rolling back to** | ${TARGET_VERSION:-(no version label)} — package \`$TARGET_PACKAGE\` (last live here: $TARGET_DEPLOYED) |
-          | **Requested by** | ${{ inputs.requested_by || github.actor }} (triggered by @${{ github.actor }}) |
+          | **Requested by** | $REQUESTED_BY (triggered by @${{ github.actor }}) |
           | **Run** | [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |
 
           $override_note
@@ -236,15 +243,16 @@ jobs:
         env:
           PROCESS_NAME: ${{ inputs.process_name }}
           ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           python scripts/update_deployment_ledger.py \
             --process-name "$PROCESS_NAME" \
             --component-id "${{ needs.prepare.outputs.component-id }}" \
             --environment "$ENVIRONMENT" \
             --package-id "${{ needs.prepare.outputs.package-id }}" \
-            --version "${{ needs.prepare.outputs.version }}" \
+            --version "$TARGET_VERSION" \
             --action rollback --status success \
-            --requested-by "${{ inputs.requested_by || github.actor }}" \
+            --requested-by "$REQUESTED_BY" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           git config user.name "github-actions[bot]"
