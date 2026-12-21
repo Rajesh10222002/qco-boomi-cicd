@@ -30,15 +30,21 @@ def _environment_id(environment):
         return json.load(f)["environment_id"]
 
 
+LIVE_NOTES = {}
+
+
 def live_deployments(client):
     """{env: {componentId: DeployedPackage}} of what Boomi says is active in each
     environment, however it got there (incl. deploys done by hand in Boomi).
-    An environment whose lookup fails is left out, not fatal."""
+    An environment whose lookup fails is left out, not fatal. What happened per
+    environment is kept in LIVE_NOTES for the job summary."""
     out = {}
     for env in ENVIRONMENTS:
         try:
-            records = client.list_deployed_packages(_environment_id(env))
+            env_id = _environment_id(env)
+            records = client.list_deployed_packages(env_id)
         except Exception as exc:
+            LIVE_NOTES[env] = f"lookup failed: {type(exc).__name__}: {exc}"
             print(f"Could not read {env} deployments from Boomi: {type(exc).__name__}: {exc}", file=sys.stderr)
             continue
         active = {}
@@ -49,6 +55,11 @@ def live_deployments(client):
             if cid and r.get("deployedDate", "") >= active.get(cid, {}).get("deployedDate", ""):
                 active[cid] = r
         out[env] = active
+        LIVE_NOTES[env] = (f"environment {env_id}: Boomi returned {len(records)} deployment record(s), "
+                           f"{len(active)} active component(s)")
+        print(f"{env}: {LIVE_NOTES[env]}")
+        for cid, r in active.items():
+            print(f"  active in {env}: {cid} v{r.get('packageVersion')} {r.get('deployedDate')}")
     return out
 
 
@@ -107,13 +118,20 @@ def main():
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
-        with open(summary_path, "a") as f:
+        with open(summary_path, "a", encoding="utf-8") as f:
             f.write(f"## Boomi components (type={args.type})\n\n")
             if show_packages:
-                f.write("| name | componentId | latestPackageId |\n|---|---|---|\n")
+                def _v(env, cid):
+                    d = live.get(env, {}).get(cid)
+                    return f"{d.get('packageVersion') or '?'} ({d.get('deployedDate', '')})" if d else "—"
+                f.write("| name | componentId | latestPackageId | live in Dev | live in PD |\n|---|---|---|---|---|\n")
                 for c in components:
-                    f.write(f"| {c.get('name', '')} | `{c.get('componentId', '')}` | "
-                            f"`{c.get('latestPackageId') or 'none yet'}` |\n")
+                    cid = c.get('componentId', '')
+                    f.write(f"| {c.get('name', '')} | `{cid}` | "
+                            f"`{c.get('latestPackageId') or 'none yet'}` | {_v('dev', cid)} | {_v('prod', cid)} |\n")
+                f.write("\n**Live deployment lookup:**\n\n")
+                for env in ENVIRONMENTS:
+                    f.write(f"- {env}: {LIVE_NOTES.get(env, 'not run')}\n")
             else:
                 f.write("| name | componentId |\n|---|---|\n")
                 for c in components:
