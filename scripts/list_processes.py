@@ -63,6 +63,9 @@ def _environment_id(environment):
 
 
 LIVE_NOTES = {}
+# {env: {componentId: [packageId, ...]}}: every package Boomi has a deployment
+# record for in that environment, active or not (incl. deploys done by hand).
+DEPLOYED = {}
 
 
 def live_deployments(client):
@@ -80,15 +83,19 @@ def live_deployments(client):
             print(f"Could not read {env} deployments from Boomi: {type(exc).__name__}: {exc}", file=sys.stderr)
             continue
         active = {}
+        history = DEPLOYED.setdefault(env, {})
         for r in records:
+            cid, pid = r.get("componentId"), r.get("packageId")
+            if cid and pid and pid not in history.setdefault(cid, []):
+                history[cid].append(pid)
             if str(r.get("active", True)).lower() == "false":
                 continue
-            cid = r.get("componentId")
             if cid and r.get("deployedDate", "") >= active.get(cid, {}).get("deployedDate", ""):
                 active[cid] = r
         out[env] = active
         LIVE_NOTES[env] = (f"environment {env_id}: Boomi returned {len(records)} deployment record(s), "
-                           f"{len(active)} active component(s)")
+                           f"{len(active)} active component(s), "
+                           f"{sum(len(v) for v in history.values())} package(s) ever deployed")
         print(f"{env}: {LIVE_NOTES[env]}")
         for cid, r in active.items():
             print(f"  active in {env}: {cid} v{r.get('packageVersion')} {r.get('deployedDate')}")
@@ -119,7 +126,10 @@ def _write_json(path, component_type, components, live=None):
           "modifiedBy": c.get("modifiedBy", ""),
           "packages": c.get("packages", []),
           "children": c.get("children", []),
-          "live": {env: _live_entry(live[env].get(c.get("componentId")), c.get("packages", [])) for env in live}}
+          "live": {env: _live_entry(live[env].get(c.get("componentId")), c.get("packages", [])) for env in live},
+          # Every package Boomi has a deployment record for, per environment
+          # (current and earlier ones), so the app knows what "was in PD before".
+          "deployed": {env: DEPLOYED.get(env, {}).get(c.get("componentId"), []) for env in live}}
          for c in components),
         key=lambda r: r["name"].lower(),
     )

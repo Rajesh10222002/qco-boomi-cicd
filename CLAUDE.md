@@ -142,7 +142,9 @@ isn't filled in yet, ask rather than inventing a value:
     (the UI flags "changed since Dev" when it's newer than Dev's package's
     `componentVersion`), the sub-processes it calls (`children`, from
     `processcall/@processId` in the saved XML: one Component GET per process;
-    `--no-children` skips it) and what's live in Dev/PD (`live`).
+    `--no-children` skips it), what's live in Dev/PD (`live`) and every package Boomi has a
+    deployment record for in each environment, active or not (`deployed`: {env: [packageId]}),
+    which is how the app knows what "was in PD before" even for deploys done by hand in Boomi.
   - `review.yml` ("Review Process", no gate/issue; its only write is one summary line per review in `deployments/reviews.csv` via `scripts/record_review.py`, committed like the ledger) runs the
     checklist and the comparison (`compare` = `dev-vs-pd`, `latest-vs-dev`,
     or `custom` with `from_package_id`/`to_package_id`, blank "to" = latest
