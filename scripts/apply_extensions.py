@@ -24,13 +24,15 @@ Missing-secret policy (--missing-policy / EXT_MISSING_POLICY): a connection with
 
 Never prints a value. Output goes to stdout as key=value lines for $GITHUB_OUTPUT (also written
 there directly when that env var is set), a markdown report to $GITHUB_STEP_SUMMARY / --out,
-and optionally a comment on a GitHub issue.
+and optionally a comment on a GitHub issue. --json-out PATH also writes the plan as JSON for
+qco-boomi-ui (item and field NAMES only, never values).
 
 Usage:
     python scripts/apply_extensions.py --process-name "My Process" --environment qa --mode plan
 """
 
 import argparse
+import json
 import os
 import sys
 
@@ -119,6 +121,27 @@ def render(process_name, environment, mode, results_by_type, policy, stopped, st
     return "\n".join(lines) + "\n"
 
 
+def plan_json(process_name, environment, mode, results_by_type, policy, stopped, rows):
+    sections = []
+    for h in HANDLERS:
+        items = [{
+            "name": r["name"], "match": r.get("match", ""), "note": r.get("note", ""),
+            "set": sorted(str(k) for k in (r["set"] or {})),
+            "missing_secret": list(r.get("missing_secret", [])),
+            "unknown": list(r.get("unknown", [])),
+        } for r in results_by_type[h.type]]
+        sections.append({"type": h.type, "title": h.title, "items": items})
+    return {
+        "enabled": True, "process_name": process_name, "environment": environment, "mode": mode,
+        "policy": policy, "stopped": stopped,
+        "to_set": sum(len(i["set"]) for s in sections for i in s["items"]),
+        "missing_secrets": sum(len(i["missing_secret"]) for s in sections for i in s["items"]),
+        "store_rows": len(rows),
+        "store_rows_for_process": sum(1 for h in HANDLERS for _ in rows_for(h, rows, process_name)),
+        "sections": sections,
+    }
+
+
 def _write_env_file(var, text):
     path = os.environ.get(var)
     if path:
@@ -147,6 +170,7 @@ def main():
     parser.add_argument("--mode", default=os.environ.get("EXT_MODE", "plan"), choices=["plan", "dry-run", "apply"])
     parser.add_argument("--missing-policy", default=os.environ.get("EXT_MISSING_POLICY", ""), choices=["warn", "stop", ""])
     parser.add_argument("--out", default="extensions_report.md")
+    parser.add_argument("--json-out", default="", help="also write the plan as JSON (names only, no values)")
     args = parser.parse_args()
     if not args.process_name or not args.environment:
         parser.error("--process-name and --environment are required (or PROCESS_NAME / ENVIRONMENT)")
@@ -188,6 +212,9 @@ def main():
                    else (f"\n❌ Verification problems: {'; '.join(problems)}\n" if problems else "\nNothing to apply.\n"))
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(report)
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(plan_json(args.process_name, args.environment, args.mode, results, policy, stopped, rows), f, indent=2)
     _write_env_file("GITHUB_STEP_SUMMARY", report + "\n")
     _post_issue_comment(report)
     _write_env_file("GITHUB_OUTPUT", f"extensions-to-set={to_set}\nextensions-missing-secrets={missing}\n")

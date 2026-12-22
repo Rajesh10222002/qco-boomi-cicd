@@ -27,7 +27,7 @@ on:
         description: "Boomi componentId — optional, resolved automatically from process_name if left blank. Only needed if the process name isn't unique."
         required: false
       comment:
-        description: "Optional note about this run (shown in the tracking issue)"
+        description: "Release notes: what changed in this version (shown in the tracking issue, the Boomi package notes and the deployment history)"
         required: false
       requested_by:
         description: "Who asked for this run (filled in by the qco-boomi-ui app; leave blank when running by hand — defaults to you)"
@@ -202,7 +202,7 @@ jobs:
           BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
           BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
           BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-        run: python package_component.py --config ../ad_hoc_components.json --version "$PKG_VERSION" --out ../packages.json
+        run: python package_component.py --config ../ad_hoc_components.json --version "$PKG_VERSION" --notes "$RUN_COMMENT" --out ../packages.json
 
       - name: Create deployment record
         id: create_deployment
@@ -250,6 +250,7 @@ jobs:
             --version "$version" \
             --action ci-deploy --status success \
             --requested-by "$REQUESTED_BY" \
+            --comment "$RUN_COMMENT" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           git config user.name "github-actions[bot]"

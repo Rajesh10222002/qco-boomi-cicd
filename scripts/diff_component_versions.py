@@ -36,8 +36,16 @@ line diff instead of the structural summary.
 
 --json-out PATH also writes the result as JSON for qco-boomi-ui:
     {"available": true, "mode": "structural"|"raw", "from_label", "to_label",
-     "changes": [{"kind": "added"|"removed"|"changed", "path", "detail", "text"}]}
+     "changes": [{"kind": "added"|"removed"|"changed", "path", "detail", "text"}],
+     "side_by_side": {"rows": [[kind, left_no, left_text, right_no, right_text], ...],
+                      "from_lines", "to_lines", "collapsed"}}
 or {"available": false, "reason": "..."}.
+
+side_by_side is a plain line diff of both documents, formatted one XML
+element per line, for the app's two-column code view. kind is "=" (same),
+"-" (only on the left), "+" (only on the right), "~" (line changed) or
+"…" (a run of unchanged lines left out: [kind, count]). Unchanged runs are
+only left out for very large documents.
 
 Usage:
     python scripts/diff_component_versions.py --component-id X --from-package-id A --to-package-id B
@@ -58,13 +66,76 @@ from boomi_client import BoomiApiError, BoomiClient
 
 PREVIEW_LINES = 400
 IDENTIFYING_ATTRS = ("name", "id", "key")
+SIDE_BY_SIDE_FULL = 20000  # rows; above this, long unchanged runs are collapsed
+SIDE_BY_SIDE_CONTEXT = 6
+
+_PACKAGES = {}
+
+
+def _package(client, component_id, package_id):
+    """The PackagedComponent record for package_id (cached; one list call per component), or None."""
+    if component_id not in _PACKAGES:
+        _PACKAGES[component_id] = {p.get("packageId"): p for p in client.list_packages(component_id, limit=200)}
+    return _PACKAGES[component_id].get(package_id)
 
 
 def _component_version_for_package(client, component_id, package_id):
-    for p in client.list_packages(component_id, limit=200):
-        if p.get("packageId") == package_id:
-            return p.get("componentVersion")
-    return None
+    p = _package(client, component_id, package_id)
+    return p.get("componentVersion") if p else None
+
+
+def _label(client, component_id, package_id, component_version):
+    p = _package(client, component_id, package_id) or {}
+    name = p.get("packageVersion") or f"package {package_id[:8]}"
+    return f"{name} (saved version {component_version})"
+
+
+def _side_by_side(from_xml, to_xml):
+    a = _pretty(from_xml).splitlines() if from_xml.strip() else []
+    b = _pretty(to_xml).splitlines() if to_xml.strip() else []
+    rows = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal":
+            rows += [["=", i1 + k + 1, a[i1 + k], j1 + k + 1, b[j1 + k]] for k in range(i2 - i1)]
+        elif op == "delete":
+            rows += [["-", i + 1, a[i], None, None] for i in range(i1, i2)]
+        elif op == "insert":
+            rows += [["+", None, None, j + 1, b[j]] for j in range(j1, j2)]
+        else:  # replace: pair lines up, the longer side runs on alone
+            for k in range(max(i2 - i1, j2 - j1)):
+                i, j = i1 + k, j1 + k
+                left = [i + 1, a[i]] if i < i2 else [None, None]
+                right = [j + 1, b[j]] if j < j2 else [None, None]
+                kind = "~" if i < i2 and j < j2 else ("-" if i < i2 else "+")
+                rows.append([kind, *left, *right])
+    collapsed = len(rows) > SIDE_BY_SIDE_FULL
+    if collapsed:
+        rows = _collapse(rows, SIDE_BY_SIDE_CONTEXT)
+    return {"rows": rows, "from_lines": len(a), "to_lines": len(b), "collapsed": collapsed}
+
+
+def _collapse(rows, ctx):
+    """Replace long runs of unchanged rows with ["…", count], keeping ctx rows next to each change."""
+    out, i, n = [], 0, len(rows)
+    while i < n:
+        if rows[i][0] != "=":
+            out.append(rows[i])
+            i += 1
+            continue
+        j = i
+        while j < n and rows[j][0] == "=":
+            j += 1
+        run = rows[i:j]
+        head = ctx if i > 0 else 0   # lines after the previous change
+        tail = ctx if j < n else 0   # lines before the next change
+        if len(run) > head + tail + 1:
+            out += run[:head]
+            out.append(["…", len(run) - head - tail])
+            out += run[len(run) - tail:]
+        else:
+            out += run
+        i = j
+    return out
 
 
 def _strip_ns(tag):
@@ -246,9 +317,9 @@ def main():
         except BoomiApiError as exc:
             _fail(f"Fetching component XML for version {from_version} failed: {exc}")
             return
-        from_label = f"package {args.from_package_id} (component v{from_version})"
+        from_label = _label(client, args.component_id, args.from_package_id, from_version)
 
-    to_label = "current live definition"
+    to_label = "latest saved version"
     if args.to_package_id:
         to_version = _component_version_for_package(client, args.component_id, args.to_package_id)
         if to_version is None:
@@ -257,7 +328,7 @@ def main():
                 "PackagedComponent may not expose that field on this account."
             )
             return
-        to_label = f"package {args.to_package_id} (component v{to_version})"
+        to_label = _label(client, args.component_id, args.to_package_id, to_version)
     else:
         to_version = None
 
@@ -271,10 +342,11 @@ def main():
 
     print("xml-diff-available=true")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    side_by_side = _side_by_side(from_xml, to_xml) if _JSON_OUT else None
 
     if changes is not None:
         _write_json({"available": True, "mode": "structural", "from_label": from_label, "to_label": to_label,
-                     "changes": [_classify(c) for c in changes]})
+                     "changes": [_classify(c) for c in changes], "side_by_side": side_by_side})
         with open(args.out, "w") as f:
             f.write(f"{from_label} -> {to_label}\n\n")
             if changes:
@@ -311,7 +383,8 @@ def main():
     _write_json({"available": True, "mode": "raw", "from_label": from_label, "to_label": to_label,
                  "changes": [{"kind": "added" if l.startswith("+") else "removed", "path": "", "detail": l[1:].rstrip("\n"),
                               "text": l.rstrip("\n")}
-                             for l in diff_lines[2:] if l[:1] in "+-"]})
+                             for l in diff_lines[2:] if l[:1] in "+-"],
+                 "side_by_side": side_by_side})
     print(f"Structural diff unavailable (XML didn't parse) — wrote a raw line diff to {args.out} instead", file=sys.stderr)
 
     if summary_path:

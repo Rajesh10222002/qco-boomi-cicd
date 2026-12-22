@@ -54,15 +54,15 @@ CURRENT_FIELDS = [
 
 
 def _lookup_metadata_by_package_id(package_id):
-    """Most recent ledger row's (component_id, version) for this package_id, or ("", "") if none."""
+    """Most recent ledger row's (component_id, version, comment) for this package_id, or ("", "", "") if none."""
     if not package_id or not os.path.exists(LEDGER_PATH):
-        return "", ""
+        return "", "", ""
     with open(LEDGER_PATH, newline="") as f:
         rows = [r for r in csv.DictReader(f) if r["package_id"] == package_id]
     if not rows:
-        return "", ""
+        return "", "", ""
     latest = rows[-1]  # ledger.csv is append-only, so the last match is the most recent
-    return latest.get("component_id", ""), latest.get("version", "")
+    return latest.get("component_id", ""), latest.get("version", ""), latest.get("comment", "")
 
 
 def _append_ledger_row(row):
@@ -107,10 +107,14 @@ def main():
 
     component_id = args.component_id
     version = args.version
-    if not component_id or not version:
-        looked_up_component_id, looked_up_version = _lookup_metadata_by_package_id(args.package_id)
+    comment = args.comment
+    if not component_id or not version or not comment:
+        looked_up_component_id, looked_up_version, looked_up_comment = _lookup_metadata_by_package_id(args.package_id)
         component_id = component_id or looked_up_component_id
         version = version or looked_up_version
+        # A promotion / rollback carries the release notes the package was built with.
+        if args.action != "ci-deploy":
+            comment = comment or looked_up_comment
 
     timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
@@ -125,7 +129,7 @@ def main():
             "action": args.action,
             "requested_by": args.requested_by,
             "run_url": args.run_url,
-            "comment": args.comment,
+            "comment": comment,
             "status": args.status,
         }
     )

@@ -16,13 +16,45 @@ against the repo secrets without ever putting the token in a terminal here.
 import argparse
 import json
 import os
+import re
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 from boomi_client import BoomiClient
 
 _ENV_DIR = os.path.join(os.path.dirname(__file__), "..", "environments")
 ENVIRONMENTS = ("dev", "prod")
+MAX_PACKAGES = 50  # versions kept per process in the catalog (newest first)
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _package_entry(p):
+    return {
+        "packageId": p.get("packageId", ""),
+        "packageVersion": p.get("packageVersion", ""),
+        "componentVersion": str(p.get("componentVersion", "") or ""),
+        "createdDate": p.get("createdDate", ""),
+        "createdBy": p.get("createdBy", ""),
+        "notes": (p.get("notes") or "")[:500],
+    }
+
+
+def sub_process_ids(client, component_id):
+    """componentIds of the processes this process calls directly (processcall/@processId),
+    in its current saved version. Empty list if the XML can't be read."""
+    try:
+        root = ET.fromstring(client.get_component_xml(component_id))
+    except Exception as exc:
+        print(f"Could not read sub-processes of {component_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return []
+    ids = []
+    for el in root.iter():
+        if el.tag.split("}", 1)[-1] == "processcall":
+            pid = el.attrib.get("processId", "")
+            if _UUID.match(pid) and pid != component_id and pid not in ids:
+                ids.append(pid)
+    return ids
 
 
 def _environment_id(environment):
@@ -63,10 +95,15 @@ def live_deployments(client):
     return out
 
 
-def _live_entry(dep):
+def _live_entry(dep, packages=()):
     if not dep:
         return None
-    return {k: dep.get(k, "") for k in ("packageId", "packageVersion", "deployedDate", "deployedBy")}
+    entry = {k: dep.get(k, "") for k in ("packageId", "packageVersion", "deployedDate", "deployedBy")}
+    # Which saved version of the process is inside the deployed package: from
+    # the package list, else from the DeployedPackage record itself.
+    cv = next((p["componentVersion"] for p in packages if p["packageId"] == entry["packageId"]), "")
+    entry["componentVersion"] = cv or str(dep.get("componentVersion", "") or "")
+    return entry
 
 
 def _write_json(path, component_type, components, live=None):
@@ -76,7 +113,13 @@ def _write_json(path, component_type, components, live=None):
     rows = sorted(
         ({"name": c.get("name", ""), "componentId": c.get("componentId", ""),
           "latestPackageId": c.get("latestPackageId") or "",
-          "live": {env: _live_entry(live[env].get(c.get("componentId"))) for env in live}}
+          # The process as saved in Boomi right now (for "changed since Dev").
+          "componentVersion": str(c.get("version", "") or ""),
+          "modifiedDate": c.get("modifiedDate", ""),
+          "modifiedBy": c.get("modifiedBy", ""),
+          "packages": c.get("packages", []),
+          "children": c.get("children", []),
+          "live": {env: _live_entry(live[env].get(c.get("componentId")), c.get("packages", [])) for env in live}}
          for c in components),
         key=lambda r: r["name"].lower(),
     )
@@ -89,6 +132,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--type", default="process", help="Boomi component type to list (default: process)")
     parser.add_argument("--json-out", default="", help="also write the list as JSON (qco-boomi-ui's process picker)")
+    parser.add_argument("--no-children", action="store_true",
+                        help="skip reading each process's XML for the sub-processes it calls (one API call per process)")
     args = parser.parse_args()
 
     client = BoomiClient()
@@ -103,7 +148,15 @@ def main():
     live = {}
     if show_packages:
         for c in components:
-            c["latestPackageId"] = client.find_latest_package(c["componentId"])
+            try:
+                pkgs = [_package_entry(p) for p in client.list_packages(c["componentId"], limit=MAX_PACKAGES)]
+            except Exception as exc:
+                print(f"Could not list packages of {c.get('name')}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                pkgs = []
+            c["packages"] = pkgs
+            c["latestPackageId"] = pkgs[0]["packageId"] if pkgs else None
+            if not args.no_children:
+                c["children"] = sub_process_ids(client, c["componentId"])
         live = live_deployments(client)
 
     _write_json(args.json_out, args.type, components, live)

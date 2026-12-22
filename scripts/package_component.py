@@ -13,11 +13,19 @@ import json
 from boomi_client import BoomiClient
 
 
+def _notes(name, version, release_notes):
+    base = f"CI package for {name} ({version})"
+    text = " ".join(release_notes.split())  # one line
+    # Boomi's limit on package notes isn't documented; keep it short.
+    return f"{base}: {text}"[:250] if text else base
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, help="components.json path")
     parser.add_argument("--version", required=True, help="Version label for this package, e.g. v1.1")
     parser.add_argument("--out", default="packages.json", help="where to write resulting package IDs")
+    parser.add_argument("--notes", default="", help="release notes, stored on the Boomi package")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -33,7 +41,7 @@ def main():
                 "Fill in the real Boomi component GUID before running CI."
             )
         package_id = client.create_packaged_component(
-            component_id, package_version=args.version, notes=f"CI package for {proc['name']} ({args.version})"
+            component_id, package_version=args.version, notes=_notes(proc["name"], args.version, args.notes)
         )
         print(f"Packaged {proc['name']} ({component_id}) -> {package_id} [{args.version}]")
         results.append(

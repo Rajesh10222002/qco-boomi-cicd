@@ -9,6 +9,8 @@ name: Review Process
 #                           Dev's current package; checklist on Dev's package
 #   compare = latest-vs-dev what the next build would change: Dev's package ->
 #                           the latest saved version; checklist on the latest
+#   compare = custom        any two versions: from_package_id -> to_package_id
+#                           (to blank = the latest saved version); checklist on "to"
 
 run-name: "Review · ${{ inputs.process_name }} · ${{ inputs.compare }} · by ${{ inputs.requested_by || github.actor }}"
 
@@ -27,6 +29,17 @@ on:
         options:
           - dev-vs-pd
           - latest-vs-dev
+          - custom
+      from_package_id:
+        description: "custom only: package to compare from (older side)"
+        required: false
+        type: string
+        default: ""
+      to_package_id:
+        description: "custom only: package to compare to (blank = latest saved version)"
+        required: false
+        type: string
+        default: ""
       component_id:
         description: "Boomi componentId (optional; the app sends it so a name shared by several processes still works)"
         required: false
@@ -50,6 +63,8 @@ permissions:
 env:
   PROCESS_NAME: ${{ inputs.process_name }}
   COMPONENT_ID_INPUT: ${{ inputs.component_id }}
+  FROM_PACKAGE_INPUT: ${{ inputs.from_package_id }}
+  TO_PACKAGE_INPUT: ${{ inputs.to_package_id }}
   COMPARE: ${{ inputs.compare || 'dev-vs-pd' }}
   REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
   BOOMI_ACCOUNT_ID: ${{ secrets.BOOMI_ACCOUNT_ID }}
@@ -111,7 +126,9 @@ jobs:
           PD_PACKAGE: ${{ steps.pd.outputs.current-package-id }}
         run: |
           mkdir -p ../review
-          if [ "$COMPARE" = "latest-vs-dev" ]; then
+          if [ "$COMPARE" = "custom" ]; then
+            from="$FROM_PACKAGE_INPUT"; to="$TO_PACKAGE_INPUT"
+          elif [ "$COMPARE" = "latest-vs-dev" ]; then
             from="$DEV_PACKAGE"; to=""
           else
             if [ -z "$DEV_PACKAGE" ]; then
@@ -134,7 +151,11 @@ jobs:
           DEV_PACKAGE: ${{ steps.dev.outputs.package-id }}
         run: |
           mkdir -p ../review
-          if [ "$COMPARE" = "latest-vs-dev" ]; then pkg=""; else pkg="$DEV_PACKAGE"; fi
+          case "$COMPARE" in
+            custom) pkg="$TO_PACKAGE_INPUT" ;;
+            latest-vs-dev) pkg="" ;;
+            *) pkg="$DEV_PACKAGE" ;;
+          esac
           if [ "$COMPARE" = "dev-vs-pd" ] && [ -z "$pkg" ]; then
             echo "Nothing deployed in Dev yet; checklist skipped." >&2
             exit 0
@@ -184,6 +205,9 @@ jobs:
               else:
                   reason = "lookup-failed"
                   message = "Boomi could not be reached to look up this process. Try again in a few minutes."
+          elif e["COMPARE"] == "custom" and not e["FROM_PACKAGE_INPUT"]:
+              status, reason = "blocked", "no-version"
+              message = "Choose the version to compare from."
           elif e["COMPARE"] == "dev-vs-pd" and not e["DEV_PACKAGE"]:
               status, reason = "blocked", "not-in-dev"
               message = (f"'{name}' isn't deployed in Dev yet, so there is nothing to compare with PD. "
@@ -204,6 +228,8 @@ jobs:
               "process_name": name, "component_id": e["COMPONENT_ID"], "compare": e["COMPARE"],
               "requested_by": e["REQUESTED_BY"], "run_url": e["RUN_URL"],
               "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "from_package_id": {"custom": e["FROM_PACKAGE_INPUT"], "latest-vs-dev": e["DEV_PACKAGE"]}.get(e["COMPARE"], e["PD_PACKAGE"]),
+              "to_package_id": {"custom": e["TO_PACKAGE_INPUT"], "latest-vs-dev": ""}.get(e["COMPARE"], e["DEV_PACKAGE"]),
               "dev": {"package_id": e["DEV_PACKAGE"], "version": e["DEV_VERSION"]},
               "pd": {"package_id": e["PD_PACKAGE"], "description": e["PD_CURRENT"]},
               "checklist": checklist, "diff": diff,

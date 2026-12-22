@@ -137,13 +137,30 @@ isn't filled in yet, ask rather than inventing a value:
 - **For qco-boomi-ui** (it never calls Boomi; it reads these artifacts via the GitHub API):
   - `list-processes.yml` uploads the `process-catalog` artifact
     (`process_catalog.json`, from `list_processes.py --json-out`) and runs
-    daily, feeding the UI's process picker.
+    daily, feeding the UI's process picker. Per process it carries every
+    version (`packages`, newest 50), the current saved `componentVersion`
+    (the UI flags "changed since Dev" when it's newer than Dev's package's
+    `componentVersion`), the sub-processes it calls (`children`, from
+    `processcall/@processId` in the saved XML: one Component GET per process;
+    `--no-children` skips it) and what's live in Dev/PD (`live`).
   - `review.yml` ("Review Process", read-only, no gate/issue) runs the
-    checklist and the structural comparison (`compare` = `dev-vs-pd` or
-    `latest-vs-dev`) and uploads the `review` artifact (`review.json`, built
-    from `validate_checklist.py --json-out` and
-    `diff_component_versions.py --json-out`). `validate_checklist.py` with an
-    empty `--package-id` checks the latest saved version.
+    checklist and the comparison (`compare` = `dev-vs-pd`, `latest-vs-dev`,
+    or `custom` with `from_package_id`/`to_package_id`, blank "to" = latest
+    saved) and uploads the `review` artifact (`review.json`, built from
+    `validate_checklist.py --json-out` and `diff_component_versions.py
+    --json-out`). The diff JSON has both the structural change list and
+    `side_by_side` (a line diff of both documents pretty-printed one element
+    per line, for the UI's two-column code view). Nothing to compare (not in
+    Dev, name not found/ambiguous) gives `status: "blocked"` + `message`,
+    not a failed run. `validate_checklist.py` with an empty `--package-id`
+    checks the latest saved version.
+  - `extensions-plan.yml` (read-only) runs `apply_extensions.py --mode plan
+    --json-out` and uploads `extensions-plan` (`plan.json`: item and field
+    names only, never values). With `EXT_SYNC` off it writes
+    `{"enabled": false}` from a plain ubuntu job, without the store runner.
+  - Release notes: `ci.yml`'s `comment` input goes into the tracking issue,
+    the Boomi package notes (one line, 250 chars) and the ledger `comment`;
+    promote/rollback ledger rows inherit it from the package's earlier row.
   - Artifact names and JSON shapes are part of the UI contract, like the
     workflow inputs: change both repos together.
 
