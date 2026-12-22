@@ -9,14 +9,6 @@ on:
         description: "Process name (as shown in Boomi / by 'List Boomi Processes')"
         required: true
         type: string
-      extensions_mode:
-        description: "Environment extensions (only when the repo variable EXT_SYNC=true): dry-run shows what would be set; apply sets them"
-        required: false
-        type: choice
-        default: dry-run
-        options:
-          - dry-run
-          - apply
       requested_by:
         description: "Who asked for this run (filled in by the qco-boomi-ui app; leave blank when running by hand — defaults to you)"
         required: false
@@ -228,41 +220,9 @@ jobs:
             echo "_Approve or reject the production deployment with **Review deployments** at the top of this page._"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # ---- Environment extensions (optional; on only when repo variable EXT_SYNC == 'true') ----
-  # Runs on the runner(s) in repo variable EXT_RUNNER_LABELS (e.g. a self-hosted runner that can
-  # reach the extension value store). Plan = before approval: reads store METADATA only and the
-  # field list from Dev; STOPS the run when a secret is missing for PD.
-  extension-plan-pd:
-    needs: prepare
-    if: ${{ vars.EXT_SYNC == 'true' }}
-    runs-on: ${{ fromJSON(vars.EXT_RUNNER_LABELS || '["self-hosted"]') }}
-    steps:
-      - uses: actions/checkout@v4
-      # Pin Python so the self-hosted runner's own (possibly too-new) Python doesn't matter.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-      - name: Plan PD extensions
-        env:
-          BOOMI_ACCOUNT_ID: ${{ secrets.BOOMI_ACCOUNT_ID }}
-          BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
-          BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
-          BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-          EXT_DB_DSN: ${{ secrets.EXT_DB_DSN }}
-          EXT_PLAN_DB_USER: ${{ secrets.EXT_PLAN_DB_USER }}
-          EXT_PLAN_DB_PASSWORD: ${{ secrets.EXT_PLAN_DB_PASSWORD }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_NUMBER: ${{ needs.prepare.outputs.issue-number }}
-          PROCESS_NAME: ${{ inputs.process_name }}
-          ENVIRONMENT: prod
-          EXT_MODE: plan
-        run: python scripts/apply_extensions.py
-
   deploy-production:
-    needs: [prepare, extension-plan-pd]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.prepare.result == 'success' && (needs.extension-plan-pd.result == 'success' || needs.extension-plan-pd.result == 'skipped') }}
+    needs: prepare
+    if: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -378,42 +338,11 @@ jobs:
             -d '{"state": "closed"}' \
             "https://api.github.com/repos/${{ github.repository }}/issues/${{ needs.prepare.outputs.issue-number }}"
 
-  # After the production deploy: set PD's connection extensions from the store
-  # (dry-run unless extensions_mode=apply).
-  apply-extensions-pd:
-    needs: [prepare, deploy-production]
-    if: ${{ vars.EXT_SYNC == 'true' && needs.deploy-production.result == 'success' }}
-    runs-on: ${{ fromJSON(vars.EXT_RUNNER_LABELS || '["self-hosted"]') }}
-    steps:
-      - uses: actions/checkout@v4
-      # Pin Python so the self-hosted runner's own (possibly too-new) Python doesn't matter.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-      - name: Apply PD extensions
-        env:
-          BOOMI_ACCOUNT_ID: ${{ secrets.BOOMI_ACCOUNT_ID }}
-          BOOMI_USERNAME: ${{ secrets.BOOMI_USERNAME }}
-          BOOMI_API_TOKEN: ${{ secrets.BOOMI_API_TOKEN }}
-          BOOMI_BASE_URL: ${{ secrets.BOOMI_BASE_URL }}
-          EXT_DB_DSN: ${{ secrets.EXT_DB_DSN }}
-          EXT_DB_USER: ${{ secrets.EXT_PD_DB_USER }}
-          EXT_DB_PASSWORD: ${{ secrets.EXT_PD_DB_PASSWORD }}
-          SECRETS_KEY: ${{ secrets.SECRETS_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_NUMBER: ${{ needs.prepare.outputs.issue-number }}
-          PROCESS_NAME: ${{ inputs.process_name }}
-          ENVIRONMENT: prod
-          EXT_MODE: ${{ inputs.extensions_mode == 'apply' && 'apply' || 'dry-run' }}
-        run: python scripts/apply_extensions.py
-
   # Safety net: closes any tracking issue still open once the run is over —
   # including when a reviewer rejects the gate (the gated job never starts, so
   # its own "finalize" step never runs) or the run is cancelled.
   close-issues:
-    needs: [prepare, deploy-production, apply-extensions-pd]
+    needs: [prepare, deploy-production]
     if: always() && needs.prepare.result != 'skipped'
     runs-on: ubuntu-latest
     steps:

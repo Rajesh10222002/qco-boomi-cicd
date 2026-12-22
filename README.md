@@ -31,8 +31,6 @@ scripts/       Python helpers that call the Boomi AtomSphere Platform API
   review.yml         Read-only checklist + comparison (Dev vs PD, latest
                       saved vs Dev, or any two versions) for the UI's
                       Review & Compare page.
-  extensions-plan.yml Read-only preview of the extension values a PD
-                      promotion would set (names only, never values).
   rollback.yml       Put any earlier version back in Dev or PD (gated).
   list-processes.yml  Look up live Boomi processes + their latest package,
                       printed to a job summary. Purely informational —

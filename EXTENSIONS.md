@@ -5,7 +5,12 @@ connection extensions (user, password, URL ...) from a store, so QA/PD don't run
 values. **Dev is never touched.** A connection with no stored values keeps what was deployed
 (the Dev values) — except that a **missing secret for PD stops the run** (QA only warns).
 
-Off by default. Nothing below changes `CD - Promote` until the repo variable `EXT_SYNC` is `true`.
+> **Currently not wired in.** The extension jobs were taken out of `CD - Promote` until a
+> self-hosted runner for this repo is set up. The scripts below still work on their own; restore
+> the jobs from git history (they ran PD only: `extension-plan-pd` / `apply-extensions-pd`) to
+> turn it back on.
+
+When wired in it is off by default: nothing below changes `CD - Promote` until the repo variable `EXT_SYNC` is `true`.
 
 ## How it runs
 

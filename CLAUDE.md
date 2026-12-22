@@ -80,7 +80,7 @@ isn't filled in yet, ask rather than inventing a value:
   be promoted from an environment it's actually been deployed to."
 - `scripts/validate_checklist.py` also follows process-call shapes (`processcall/@processId`, recursive to any depth, cycle-guarded) and runs the same 12-item checklist on each linked process in its own report section. Deliberately does NOT check whether a sub-process is deployed in QA/PD (removed on request). The `processId` attribute is confirmed against a real parent + sub-process.
 - `.github/workflows/deployment-history.yml` (read-only: env + process -> every Boomi DeployedPackage record, incl. manual deploys, with CURRENT marked) and `rollback.yml` (env + process + package id from that table -> validates against Boomi's history via `scripts/resolve_rollback_target.py`, tracking issue + diff, environment gate, redeploys, verifies with Boomi, ledger row `action=rollback`). Boomi, not deployments/*.csv, is the source of truth for history. Unconfirmed against a real account: whether Boomi's DeployedPackage query keeps *inactive* (previous) records — if it only returns the active one, history shows a single row and `allow_undeployed` is the way to roll back to a built package.
-- **Environment extensions from a store** (see `EXTENSIONS.md`; off unless repo variable `EXT_SYNC=true`): `scripts/apply_extensions.py` (modes plan / dry-run / apply), `extension_store.py` (Oracle or file provider, Fernet-encrypted secrets), `seed_extension_values.py`, `extension_probe.py` + `extension-probe.yml`. `cd.yml` gained `extension-plan-qa/pd` (before the gates; PD missing secret stops the run) and `apply-extensions-qa/pd` (after the deploys), running on `vars.EXT_RUNNER_LABELS`. Boomi's EnvironmentExtensions JSON shape and the partial-update call are UNVERIFIED against a real account — first runs are dry-run.
+- **Environment extensions from a store** (see `EXTENSIONS.md`; off unless repo variable `EXT_SYNC=true`): `scripts/apply_extensions.py` (modes plan / dry-run / apply), `extension_store.py` (Oracle or file provider, Fernet-encrypted secrets), `seed_extension_values.py`, `extension_probe.py` + `extension-probe.yml`. **Not wired into `cd.yml` right now** (removed on request, along with `extensions-plan.yml` and the UI's "PD values" page) until a self-hosted runner that can reach the store is set up for this repo; the scripts stay. To bring it back, restore `cd.yml`'s `extension-plan-pd` / `apply-extensions-pd` jobs and `extensions_mode` input from git history, plus `extensions-plan.yml`, and change both repos together (the UI must send `extensions_mode` again). Boomi's EnvironmentExtensions JSON shape and the partial-update call are UNVERIFIED against a real account — first runs are dry-run.
 - `scripts/describe_current.py` — display-only (never used for a
   control-flow decision, unlike `resolve_current_package.py`): prints a
   one-line human-readable description of whatever `deployments/current.csv`
@@ -124,7 +124,7 @@ isn't filled in yet, ask rather than inventing a value:
   the issue), mirroring `cd.yml`'s split so the reviewer isn't approving
   blind. Has a `concurrency` group keyed on `process_name`.
 - `.github/workflows/cd.yml` — `workflow_dispatch` with only
-  `process_name` (+ `extensions_mode`, `requested_by`). It resolves the
+  `process_name` (+ `requested_by`). It resolves the
   current Dev package (ledger, else Boomi's live deployment) and deploys it
   to production behind the `production` Environment gate. The prepare job
   opens a tracking issue with a before/after diff ahead of the gate; the
@@ -154,10 +154,6 @@ isn't filled in yet, ask rather than inventing a value:
     Dev, name not found/ambiguous) gives `status: "blocked"` + `message`,
     not a failed run. `validate_checklist.py` with an empty `--package-id`
     checks the latest saved version.
-  - `extensions-plan.yml` (read-only) runs `apply_extensions.py --mode plan
-    --json-out` and uploads `extensions-plan` (`plan.json`: item and field
-    names only, never values). With `EXT_SYNC` off it writes
-    `{"enabled": false}` from a plain ubuntu job, without the store runner.
   - Release notes: `ci.yml`'s `comment` input goes into the tracking issue,
     the Boomi package notes (one line, 250 chars) and the ledger `comment`;
     promote/rollback ledger rows inherit it from the package's earlier row.
