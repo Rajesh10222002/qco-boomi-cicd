@@ -19,11 +19,14 @@ def _environment_id(environment):
         return json.load(f)["environment_id"]
 
 
-def lookup(name, environment):
-    """(package_id, component_id, version, deployed_date, deployed_by) from Boomi, or None. Never raises on API trouble."""
+def lookup(name, environment, component_id=""):
+    """(package_id, component_id, version, deployed_date, deployed_by) from Boomi, or None. Never raises on API trouble.
+
+    Pass component_id when it is already known: then the name is not looked up,
+    which also works when several Boomi processes share the same name."""
     try:
         client = BoomiClient()
-        component_id = client.find_component_by_name(name)
+        component_id = component_id or client.find_component_by_name(name)
         dep = client.find_deployed_package(component_id, _environment_id(environment))
     except Exception as exc:
         print(f"Boomi live-deployment lookup failed for '{name}' in {environment}: {type(exc).__name__}: {exc}", file=sys.stderr)

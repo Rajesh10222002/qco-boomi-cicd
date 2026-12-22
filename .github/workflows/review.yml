@@ -27,6 +27,11 @@ on:
         options:
           - dev-vs-pd
           - latest-vs-dev
+      component_id:
+        description: "Boomi componentId (optional; the app sends it so a name shared by several processes still works)"
+        required: false
+        type: string
+        default: ""
       requested_by:
         description: "Who asked for this run (filled in by the qco-boomi-ui app; leave blank when running by hand)"
         required: false
@@ -36,9 +41,15 @@ on:
 permissions:
   contents: read
 
+# A review never fails just because there is nothing to compare: when the
+# process can't be found, or (dev-vs-pd) isn't deployed in Dev yet, review.json
+# is still uploaded with status "blocked" and a plain-language message, which
+# the app shows instead of an error.
+#
 # Inputs reach shell steps only through env vars, never as ${{ }} in a script.
 env:
   PROCESS_NAME: ${{ inputs.process_name }}
+  COMPONENT_ID_INPUT: ${{ inputs.component_id }}
   COMPARE: ${{ inputs.compare || 'dev-vs-pd' }}
   REQUESTED_BY: ${{ inputs.requested_by || github.actor }}
   BOOMI_ACCOUNT_ID: ${{ secrets.BOOMI_ACCOUNT_ID }}
@@ -62,21 +73,36 @@ jobs:
       - name: Resolve process
         id: comp
         working-directory: scripts
-        run: python write_ad_hoc_config.py --name "$PROCESS_NAME" --out ../adhoc.json >> "$GITHUB_OUTPUT"
+        run: |
+          if python write_ad_hoc_config.py --name "$PROCESS_NAME" --component-id "$COMPONENT_ID_INPUT" \
+               --out ../adhoc.json > ../resolve.out 2> ../resolve.err; then
+            cat ../resolve.out >> "$GITHUB_OUTPUT"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            cat ../resolve.err >&2
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Process '$PROCESS_NAME' could not be looked up in Boomi; the review is marked blocked."
+          fi
 
       - name: Current Dev package
         id: dev
+        if: steps.comp.outputs.found == 'true'
         continue-on-error: true
         working-directory: scripts
-        run: python resolve_current_package.py --name "$PROCESS_NAME" --environment dev >> "$GITHUB_OUTPUT"
+        env:
+          COMPONENT_ID: ${{ steps.comp.outputs.resolved-component-id }}
+        run: python resolve_current_package.py --name "$PROCESS_NAME" --component-id "$COMPONENT_ID" --environment dev >> "$GITHUB_OUTPUT"
 
       - name: Current PD package
         id: pd
+        if: steps.comp.outputs.found == 'true'
+        continue-on-error: true
         working-directory: scripts
         run: python describe_current.py --name "$PROCESS_NAME" --environment prod >> "$GITHUB_OUTPUT"
 
       - name: Compare
         id: diff
+        if: steps.comp.outputs.found == 'true'
         continue-on-error: true
         working-directory: scripts
         env:
@@ -100,6 +126,7 @@ jobs:
 
       - name: Checklist
         id: checklist
+        if: steps.comp.outputs.found == 'true'
         continue-on-error: true
         working-directory: scripts
         env:
@@ -120,7 +147,8 @@ jobs:
       - name: Assemble review.json
         if: always() && steps.comp.outcome == 'success'
         env:
-          COMPONENT_ID: ${{ steps.comp.outputs.resolved-component-id }}
+          FOUND: ${{ steps.comp.outputs.found }}
+          COMPONENT_ID: ${{ steps.comp.outputs.resolved-component-id || inputs.component_id }}
           DEV_PACKAGE: ${{ steps.dev.outputs.package-id }}
           DEV_VERSION: ${{ steps.dev.outputs.version }}
           PD_PACKAGE: ${{ steps.pd.outputs.current-package-id }}
@@ -134,17 +162,46 @@ jobs:
           import json, os
           from datetime import datetime, timezone
           e = os.environ
+          name = e["PROCESS_NAME"]
+
+          # Is there anything to review? If not, say why in plain words.
+          status, reason, message = "ok", "", ""
+          if e["FOUND"] != "true":
+              err = ""
+              if os.path.exists("resolve.err"):
+                  with open("resolve.err", encoding="utf-8") as f:
+                      lines = [l.strip() for l in f if l.strip()]
+                  err = lines[-1] if lines else ""
+              status = "blocked"
+              if err.startswith("Multiple"):
+                  reason = "ambiguous"
+                  message = (f"More than one Boomi process is named '{name}'. Refresh the process list "
+                             "and pick it again, so the exact process is used.")
+              elif err.startswith("No live"):
+                  reason = "not-found"
+                  message = (f"No process named '{name}' was found in Boomi. It may have been renamed or deleted; "
+                             "refresh the process list and pick it again.")
+              else:
+                  reason = "lookup-failed"
+                  message = "Boomi could not be reached to look up this process. Try again in a few minutes."
+          elif e["COMPARE"] == "dev-vs-pd" and not e["DEV_PACKAGE"]:
+              status, reason = "blocked", "not-in-dev"
+              message = (f"'{name}' isn't deployed in Dev yet, so there is nothing to compare with PD. "
+                         "Build and deploy it to Dev first, then run this review again.")
+
           def load(path, failed_msg):
               if os.path.exists(path):
                   with open(path, encoding="utf-8") as f:
                       return json.load(f)
               return {"error": failed_msg}
-          checklist = load("review/checklist.json",
-                           "Nothing deployed in Dev yet." if e["COMPARE"] == "dev-vs-pd" and not e["DEV_PACKAGE"]
-                           else "The checklist could not be run (see the run log).")
-          diff = load("review/diff.json", "The comparison could not be produced (see the run log).")
+          if status == "blocked":
+              checklist, diff = {"error": message}, {"available": False, "reason": message}
+          else:
+              checklist = load("review/checklist.json", "The checklist could not be run (see the run log).")
+              diff = load("review/diff.json", "The comparison could not be produced (see the run log).")
           review = {
-              "process_name": e["PROCESS_NAME"], "component_id": e["COMPONENT_ID"], "compare": e["COMPARE"],
+              "status": status, "blocked_reason": reason, "message": message,
+              "process_name": name, "component_id": e["COMPONENT_ID"], "compare": e["COMPARE"],
               "requested_by": e["REQUESTED_BY"], "run_url": e["RUN_URL"],
               "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "dev": {"package_id": e["DEV_PACKAGE"], "version": e["DEV_VERSION"]},
@@ -153,6 +210,9 @@ jobs:
           }
           with open("review/review.json", "w", encoding="utf-8") as f:
               json.dump(review, f, indent=2)
+          if status == "blocked":
+              with open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write(f"### Review not run\n\n{message}\n")
           PY
 
       - name: Upload review

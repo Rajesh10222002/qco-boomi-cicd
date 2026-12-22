@@ -30,7 +30,12 @@ def main():
     component_id = args.component_id
     if not component_id:
         client = BoomiClient()
-        component_id = client.find_component_by_name(args.name)
+        try:
+            component_id = client.find_component_by_name(args.name)
+        except LookupError as exc:
+            # One readable line (no traceback): review.yml shows it to the user.
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(2)
         print(f"Resolved '{args.name}' -> componentId {component_id}", file=sys.stderr)
 
     config = {

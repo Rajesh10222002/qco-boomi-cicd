@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--name", required=True)
     parser.add_argument("--environment", required=True, choices=["dev", "qa", "prod"])
     parser.add_argument("--version", default="", help="Promote this specific version instead of whatever's current")
+    parser.add_argument("--component-id", default="", help="Boomi componentId, if already known (skips the name lookup)")
     args = parser.parse_args()
 
     if args.version:
@@ -86,7 +87,7 @@ def main():
         # deployment and use the ledger only if Boomi can't be asked.
         from live_deployment import lookup
 
-        live = lookup(args.name, args.environment)
+        live = lookup(args.name, args.environment, args.component_id)
         if live:
             if result is None:
                 print(
