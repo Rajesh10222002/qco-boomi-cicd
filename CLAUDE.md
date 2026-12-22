@@ -150,7 +150,13 @@ isn't filled in yet, ask rather than inventing a value:
     `validate_checklist.py --json-out` and `diff_component_versions.py
     --json-out`). The diff JSON has both the structural change list and
     `side_by_side` (a line diff of both documents pretty-printed one element
-    per line, for the UI's two-column code view). Nothing to compare (not in
+    per line, for the UI's two-column code view) and `sub_processes`: every process it calls
+    (any depth up to 8, at most 40) compared at the version each side used — from
+    `BoomiClient.get_package_manifest()` (PackagedComponentManifest, UNVERIFIED), else the
+    sub-process's newest version saved before that package was built
+    (`list_component_versions()`); "latest saved" uses each one's latest. An unresolvable one is
+    `status: unknown` with a reason, never a failed run; `--no-sub-processes` turns it off.
+    ci/cd/rollback tracking issues get the same list as text. Nothing to compare (not in
     Dev, name not found/ambiguous) gives `status: "blocked"` + `message`,
     not a failed run. `validate_checklist.py` with an empty `--package-id`
     checks the latest saved version.

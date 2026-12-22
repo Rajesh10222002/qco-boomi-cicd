@@ -299,6 +299,45 @@ class BoomiClient:
         packages = self.list_packages(component_id, limit=1)
         return packages[0]["packageId"] if packages else None
 
+    def get_package_manifest(self, package_id):
+        """
+        {componentId: componentVersion} for every component a package was
+        built with (the process and what it references, e.g. sub-processes),
+        from GET /PackagedComponentManifest/{packageId}.
+
+        UNVERIFIED against a real account: the response shape is read
+        leniently (componentInfo[] with id/componentId and version) — callers
+        should treat an exception or an empty dict as "unknown" and fall back.
+        """
+        resp = self._request("GET", self._url("PackagedComponentManifest", package_id))
+        data = resp.json()
+        items = data.get("componentInfo") or data.get("componentInfos") or []
+        if isinstance(items, dict):
+            items = [items]
+        out = {}
+        for it in items:
+            cid = it.get("id") or it.get("componentId")
+            ver = it.get("version") or it.get("componentVersion")
+            if cid and ver is not None:
+                out[cid] = str(ver)
+        return out
+
+    def list_component_versions(self, component_id):
+        """Every saved version of one component (ComponentMetadata rows: version, modifiedDate, ...), oldest first."""
+        query = {"QueryFilter": {"expression": {"operator": "EQUALS", "property": "componentId", "argument": [component_id]}}}
+        resp = self._request("POST", self._url("ComponentMetadata", "query"), json=query)
+        data = resp.json()
+        results = list(data.get("result", []))
+        token = data.get("queryToken")
+        while token:
+            resp = self._request("POST", self._url("ComponentMetadata", "queryMore"), data=token,
+                                 headers={"Content-Type": "text/plain"})
+            data = resp.json()
+            results.extend(data.get("result", []))
+            token = data.get("queryToken")
+        results.sort(key=lambda r: int(r.get("version") or 0))
+        return results
+
     def get_component_xml(self, component_id, version=None):
         """
         Fetch the raw XML definition of a component: the current (latest)

@@ -38,14 +38,26 @@ line diff instead of the structural summary.
     {"available": true, "mode": "structural"|"raw", "from_label", "to_label",
      "changes": [{"kind": "added"|"removed"|"changed", "path", "detail", "text"}],
      "side_by_side": {"rows": [[kind, left_no, left_text, right_no, right_text], ...],
-                      "from_lines", "to_lines", "collapsed"}}
+                      "from_lines", "to_lines", "collapsed"},
+     "sub_processes": {"available", "changed", "truncated", "items": [{"component_id", "name",
+                       "depth", "parent", "from_version", "to_version",
+                       "status": "changed"|"unchanged"|"added"|"removed"|"unknown",
+                       "reason", "changes", "side_by_side"}]}}
 or {"available": false, "reason": "..."}.
 
 side_by_side is a plain line diff of both documents, formatted one XML
 element per line, for the app's two-column code view. kind is "=" (same),
 "-" (only on the left), "+" (only on the right), "~" (line changed) or
 "…" (a run of unchanged lines left out: [kind, count]). Unchanged runs are
-only left out for very large documents.
+only left out for very large documents (always, for sub-processes).
+
+Sub-processes: every process the two versions call (processcall/@processId,
+any depth up to 8, at most 40) is compared too, at the version each side
+used — from the package manifest (PackagedComponentManifest, unverified),
+else the sub-process's newest version saved before that package was built;
+the "latest saved" side uses each sub-process's latest saved version.
+A sub-process that can't be resolved is listed as "unknown" with a reason,
+never failing the run. --no-sub-processes turns this off.
 
 Usage:
     python scripts/diff_component_versions.py --component-id X --from-package-id A --to-package-id B
@@ -260,8 +272,136 @@ def _pretty(xml_text):
     return "\n".join(line for line in pretty.splitlines() if line.strip()) + "\n"
 
 
+SUB_MAX_DEPTH = 8
+SUB_MAX_COUNT = 40
+_UUID = re.compile(r"^[0-9a-fA-F-]{36}$")
+
+
+def _called_ids(xml_text):
+    """processcall/@processId of every sub-process a component calls, in document order."""
+    try:
+        root = ET.fromstring(xml_text) if xml_text.strip() else None
+    except ET.ParseError:
+        return []
+    out = []
+    for el in root.iter() if root is not None else []:
+        pid = el.attrib.get("processId", "")
+        if _strip_ns(el.tag) == "processcall" and _UUID.match(pid) and pid not in out:
+            out.append(pid)
+    return out
+
+
+def _root_attr(xml_text, key):
+    try:
+        return ET.fromstring(xml_text).attrib.get(key, "") if xml_text.strip() else ""
+    except ET.ParseError:
+        return ""
+
+
+class _Side:
+    """Which saved version of a sub-process one side of the comparison used.
+
+    A package side looks it up in the package manifest; if that's unavailable,
+    it takes the sub-process's newest version saved before the parent's package
+    was built. The "latest saved" side (package_id None) always means latest.
+    """
+
+    def __init__(self, client, parent_id, package_id):
+        self.client, self.package_id = client, package_id
+        self._manifest = None
+        self._built = ((_package(client, parent_id, package_id) or {}).get("createdDate", "")
+                       if package_id else "")
+
+    def version(self, component_id):
+        """(version or None for "latest", how it was found); raises LookupError if unknown."""
+        if not self.package_id:
+            return None, "latest"
+        if self._manifest is None:
+            try:
+                self._manifest = self.client.get_package_manifest(self.package_id)
+            except Exception as exc:  # unverified call: any failure just means "use the fallback"
+                print(f"Package manifest unavailable for {self.package_id}: {exc}", file=sys.stderr)
+                self._manifest = {}
+        if component_id in self._manifest:
+            return self._manifest[component_id], "package"
+        if self._built:
+            saved = [v for v in self.client.list_component_versions(component_id)
+                     if (v.get("modifiedDate") or v.get("createdDate") or "") <= self._built]
+            if saved:
+                return str(saved[-1].get("version")), "saved before the package was built"
+        raise LookupError("couldn't tell which version this package used")
+
+
+def _sub_processes(client, root_id, from_side, to_side, from_xml, to_xml):
+    """Compare every sub-process (any depth) between the two sides. Never raises."""
+    items, seen = [], {root_id}
+    queue = [(cid, 1, "", cid in _called_ids(from_xml) if from_side else False, cid in _called_ids(to_xml))
+             for cid in dict.fromkeys(_called_ids(from_xml) + _called_ids(to_xml))]
+    truncated = False
+    while queue:
+        cid, depth, parent, in_from, in_to = queue.pop(0)
+        if cid in seen:
+            continue
+        if len(items) >= SUB_MAX_COUNT:
+            truncated = True
+            break
+        seen.add(cid)
+        item = {"component_id": cid, "name": "", "depth": depth, "parent": parent,
+                "from_version": None, "to_version": None, "status": "unknown", "reason": "",
+                "changes": [], "side_by_side": None}
+        items.append(item)
+        fx = tx = ""
+        same = False
+        try:
+            if in_to:
+                tv, _ = to_side.version(cid)
+                tx = client.get_component_xml(cid, version=tv)
+                item["to_version"] = tv or _root_attr(tx, "version") or None
+            if in_from:
+                fv, _ = from_side.version(cid)
+                item["from_version"] = fv
+                same = in_to and str(fv) == str(item["to_version"])
+                fx = tx if same else client.get_component_xml(cid, version=fv)
+            item["name"] = _root_attr(tx or fx, "name")
+            if in_from and not in_to:
+                item["status"] = "removed"
+            elif in_to and not in_from:
+                item["status"] = "added"
+            elif same:
+                item["status"] = "unchanged"
+            else:
+                changes = _structural_diff(fx, tx)
+                item["changes"] = [_classify(c) for c in changes] if changes is not None else []
+                item["status"] = "changed" if changes != [] else "unchanged"
+                if item["status"] == "changed":
+                    sbs = _side_by_side(fx, tx)
+                    if not sbs["collapsed"]:
+                        sbs["rows"], sbs["collapsed"] = _collapse(sbs["rows"], SIDE_BY_SIDE_CONTEXT), True
+                    item["side_by_side"] = sbs
+        except (LookupError, BoomiApiError) as exc:
+            item["status"], item["reason"] = "unknown", str(exc)
+        if depth < SUB_MAX_DEPTH:
+            f_calls, t_calls = _called_ids(fx), _called_ids(tx)
+            # Depth-first, so each sub-process is listed right under the one that calls it.
+            queue[0:0] = [(k, depth + 1, item["name"] or cid, k in f_calls, k in t_calls)
+                          for k in dict.fromkeys(f_calls + t_calls)]
+    return {"available": True, "items": items, "truncated": truncated,
+            "changed": sum(i["status"] in ("changed", "added", "removed") for i in items)}
+
+
+def _sub_text(subs):
+    lines = []
+    for i in subs["items"]:
+        name = i["name"] or i["component_id"]
+        ver = f"{i['from_version'] or '-'} -> {i['to_version'] or '-'}"
+        lines.append(f"{'  ' * (i['depth'] - 1)}- {name} ({ver}): {i['status']}"
+                     + (f", {len(i['changes'])} change(s)" if i["status"] == "changed" else "")
+                     + (f" — {i['reason']}" if i["reason"] else ""))
+    return lines
+
+
 _JSON_OUT = None
-_LINE = re.compile(r"^(?P<path>.*?): (?P<detail>(?:attribute '|value changed|added|removed|number of ).*)$", re.S)
+_LINE =re.compile(r"^(?P<path>.*?): (?P<detail>(?:attribute '|value changed|added|removed|number of ).*)$", re.S)
 
 
 def _write_json(obj):
@@ -296,6 +436,8 @@ def main():
     parser.add_argument("--to-package-id", default="")
     parser.add_argument("--out", default="component_diff.txt")
     parser.add_argument("--json-out", default="", help="also write the result as JSON (for qco-boomi-ui)")
+    parser.add_argument("--no-sub-processes", action="store_true",
+                        help="don't compare the sub-processes this process calls")
     args = parser.parse_args()
     global _JSON_OUT
     _JSON_OUT = args.json_out or None
@@ -340,19 +482,33 @@ def main():
 
     changes = _structural_diff(from_xml, to_xml)
 
+    subs = {"available": False, "reason": "not requested"}
+    if not args.no_sub_processes:
+        try:
+            subs = _sub_processes(client, args.component_id,
+                                  _Side(client, args.component_id, args.from_package_id) if args.from_package_id else None,
+                                  _Side(client, args.component_id, args.to_package_id or None), from_xml, to_xml)
+        except Exception as exc:  # never let the sub-process part cost the main diff
+            subs = {"available": False, "reason": f"Comparing sub-processes failed: {exc}"}
+            print(subs["reason"], file=sys.stderr)
+    sub_lines = _sub_text(subs) if subs.get("available") else []
+
     print("xml-diff-available=true")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     side_by_side = _side_by_side(from_xml, to_xml) if _JSON_OUT else None
 
     if changes is not None:
         _write_json({"available": True, "mode": "structural", "from_label": from_label, "to_label": to_label,
-                     "changes": [_classify(c) for c in changes], "side_by_side": side_by_side})
+                     "changes": [_classify(c) for c in changes], "side_by_side": side_by_side,
+                     "sub_processes": subs})
         with open(args.out, "w") as f:
             f.write(f"{from_label} -> {to_label}\n\n")
             if changes:
                 f.write("\n".join(changes) + "\n")
             else:
                 f.write("(no differences)\n")
+            if sub_lines:
+                f.write("\nSub-processes:\n" + "\n".join(sub_lines) + "\n")
         print(f"{len(changes)} change(s) written to {args.out}", file=sys.stderr)
 
         if summary_path:
@@ -367,6 +523,9 @@ def main():
                     if len(changes) > len(preview):
                         f.write(f"\n... truncated, {len(changes) - len(preview)} more change(s) — see the {args.out} artifact\n")
                 f.write("\n</details>\n")
+                if sub_lines:
+                    f.write(f"\n<details><summary>Sub-processes ({subs['changed']} changed)</summary>\n\n"
+                            + "\n".join(sub_lines) + "\n\n</details>\n")
         return
 
     # Fallback: one or both documents didn't parse as XML — a raw pretty-printed line diff beats nothing.
@@ -384,7 +543,7 @@ def main():
                  "changes": [{"kind": "added" if l.startswith("+") else "removed", "path": "", "detail": l[1:].rstrip("\n"),
                               "text": l.rstrip("\n")}
                              for l in diff_lines[2:] if l[:1] in "+-"],
-                 "side_by_side": side_by_side})
+                 "side_by_side": side_by_side, "sub_processes": subs})
     print(f"Structural diff unavailable (XML didn't parse) — wrote a raw line diff to {args.out} instead", file=sys.stderr)
 
     if summary_path:
