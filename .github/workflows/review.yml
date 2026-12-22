@@ -1,9 +1,11 @@
 name: Review Process
 
-# Read-only pre-promotion review for qco-boomi-ui's "Review & Compare" page:
-# runs the checklist (checklist.md) and a structural comparison, and uploads
-# both as the `review` artifact (review.json). Deploys nothing, opens no
-# issue, needs no approval.
+# Pre-promotion review for qco-boomi-ui's "Review & Compare" page: runs the
+# checklist (checklist.md) and a structural comparison, and uploads both as
+# the `review` artifact (review.json). Deploys nothing, opens no issue, needs
+# no approval. Its only write: a one-line summary appended to
+# deployments/reviews.csv (scripts/record_review.py), kept after the artifact
+# expires.
 #
 #   compare = dev-vs-pd     what promoting would change: PD's live package ->
 #                           Dev's current package; checklist on Dev's package
@@ -52,7 +54,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write # only to commit the summary line in deployments/reviews.csv
 
 # A review never fails just because there is nothing to compare: when the
 # process can't be found, or (dev-vs-pd) isn't deployed in Dev yet, review.json
@@ -248,3 +250,33 @@ jobs:
           name: review
           path: review/
           retention-days: 30
+
+      # Keep a summary of every review in the repo (the artifact above expires
+      # after 30 days). Never fails the review: a push that loses three races
+      # in a row is only a warning, like the deployment ledger.
+      - name: Record review summary
+        if: always() && steps.comp.outcome == 'success'
+        continue-on-error: true
+        run: |
+          [ -f review/review.json ] || { echo "No review.json; nothing to record."; exit 0; }
+          python scripts/record_review.py --review review/review.json --csv deployments/reviews.csv
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deployments/reviews.csv
+          if git diff --cached --quiet; then
+            echo "No review summary to commit."
+            exit 0
+          fi
+          git commit -m "Record review: $PROCESS_NAME ($COMPARE)"
+          pushed=false
+          for attempt in 1 2 3; do
+            git fetch origin "${{ github.ref_name }}"
+            if git rebase "origin/${{ github.ref_name }}" && git push origin "HEAD:${{ github.ref_name }}"; then
+              pushed=true
+              break
+            fi
+            sleep $((attempt * 3))
+          done
+          if [ "$pushed" != true ]; then
+            echo "::warning::Could not push the review summary to deployments/reviews.csv after 3 attempts."
+          fi
